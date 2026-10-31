@@ -137,6 +137,12 @@ def fetch_git(row, destination, current_path, network):
     tree = git(destination, 'ls-tree', '-r', source['commit'])
     if any(line.startswith(('160000 ', '120000 ')) for line in tree.splitlines()):
         raise ValueError('Submodules and Git symlinks require separate support; no live writes performed')
+    for key, choices in (('core.autocrlf', ('true', 'false', 'input')), ('core.eol', ('native', 'lf', 'crlf'))):
+        value = source.get('git_state', {}).get('checkout_config', {}).get(key)
+        if value is not None:
+            if value.lower() not in choices:
+                raise ValueError('Invalid recorded checkout configuration')
+            git(destination, 'config', key, value.lower())
     git(destination, 'checkout', '--detach', source['commit'])
     if git(destination, 'rev-parse', 'HEAD') != source['commit']:
         raise ValueError('Prepared Git commit mismatch')
@@ -246,7 +252,7 @@ def prepare_code(row, manifest, store, folder, current_path, network):
                 destination.mkdir(parents=True, exist_ok=True)
             else:
                 if files.hash_file(origin) != entry['sha256']:
-                    raise ValueError('Git source bytes do not match target snapshot')
+                    raise ValueError('Git source bytes do not match target snapshot: ' + relative)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(origin, destination)
     else:
@@ -280,6 +286,9 @@ class Journal:
         backup = self.job / 'backup' / str(len(self.steps))
         step = {'path': str(path), 'backup': str(backup), 'old': old,
                 'new': inventory(source) if source else None, 'done': False}
+        if path.name == '.git' and old is not None:
+            from .version_records import git_restore_state
+            step['git_state'] = git_restore_state(path.parent)
         self.steps.append(step)
         atomic_json(self.path, self.steps)
         if old is not None:
@@ -343,6 +352,8 @@ def apply_code(journal, action, current, target, payload):
     if target is None or row['kind'] == 'configuration' and not target['present']:
         journal.replace(root)
         return
+    from . import restore_git
+    restore_git.preflight(root, current, target, action, payload)
     prepared = Path(payload['content'])
     if row['kind'] == 'configuration' or prepared.is_file():
         journal.replace(root, prepared)

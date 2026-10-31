@@ -117,9 +117,49 @@ def binding(manifest):
     for key in ('id', 'created', 'label', 'statistics', 'capabilities', 'artifacts'):
         value.pop(key, None)
     for row in value['resources']:
+        # Git status includes protected task logs and excluded user content.
+        # Managed file evidence and separate Git metadata binding cover mutations.
+        source = row.get('source', {})
+        if isinstance(source.get('git_state'), dict):
+            source['git_state'].pop('status_porcelain_z', None)
         if row.get('protected'):
             row['source'] = {'kind': 'protected_manager'}
     return state.digest(value)
+
+
+def verify_git_actions(value):
+    from . import restore_git
+    results = []
+    for item in value['actions']:
+        expected = (item.get('payload') or {}).get('git_expected')
+        if expected:
+            row = item['target'] or item['current']
+            results.append(restore_git.verify(Path(value['runtime']['core']) / row['relative_path'], expected))
+    return results
+
+
+def verify_environment(value, runtime):
+    current = scan(runtime)
+    result = diff.compare(current, value['target'], value.get('comparison_mode', 'strict'))
+    git_results = verify_git_actions(value)
+    mismatches = []
+    observed = diff.index(current)
+    for item in value['actions']:
+        if item['kind'] == 'package':
+            continue
+        target = item.get('target')
+        row = observed.get(item['resource_id'].casefold())
+        if target and target.get('present', True):
+            if not row or diff.tree(row, current) != diff.tree(target, value['target']):
+                mismatches.append(item['resource_id'])
+        elif row and row.get('present', True):
+            mismatches.append(item['resource_id'])
+    success = not mismatches and not result['change_count'] and not result['unverified_count'] and not result['blocked_resources']
+    return {'status': 'no_changes' if success else 'residual_differences',
+            'environment_rescanned': True, 'read_only': True, 'git_results': git_results, 'resource_mismatches': mismatches,
+            'differences': result['change_count'], 'unverified': result['unverified_count'],
+            'comparison': result, 'diff': result,
+            'blockers': [r for r in result['resources'] if r.get('blockers')] if 'resources' in result else []}
 
 
 def checked_plan(current, target, store, comparison_mode='strict'):
@@ -219,6 +259,9 @@ def prepare(record_id, fingerprint, confirmed=False, allow_network=False, *, run
                             item['payload'] = material.prepare_code(b, target, store, folder, path if a else None, allow_network)
                     else:
                         item['payload'] = None
+                    if b and b['source']['kind'] == 'git' and item['payload']:
+                        from . import restore_git
+                        restore_git.prepare(b, item['payload'], folder, path if a else None, allow_network)
                     # Moving a whole plugin is allowed only after every contained path is checked.
                     if a and (b is None or item['payload'] and Path(item['payload']['content']).is_file()):
                         if any(e['reason'] in ('outside_scope_v1', 'configuration_not_allowlisted') for e in a.get('excluded', [])):
@@ -279,6 +322,8 @@ def start(job_id, plan_hash, confirmed=False):
         if value['expires'] < time.time() or runtime != value['runtime']:
             raise ValueError('Prepared task expired or belongs to another process')
         with records.LOCK:
+            if binding(scan(runtime)) != value['current_binding']:
+                raise ValueError('Environment changed since preparation; prepare again')
             # frozen() verified the complete prepared payload. Execution uses it,
             # not the original backup objects; do not rehash the store or rescan.
             if value.get('package_layout'):
@@ -352,9 +397,20 @@ def execute(job, value):
         raise ValueError('Original ComfyUI process is still running; no offline mutation allowed')
     if Path(sys.executable).resolve() != Path(runtime['python']).resolve():
         raise ValueError('Worker interpreter mismatch')
+    if binding(scan(runtime)) != value['current_binding']:
+        raise ValueError('Environment changed after shutdown; no writes performed')
     package_layout = value.get('package_layout')
     if package_layout:
         restore_installed.verify_before(value['actions'], package_layout, runtime['manager'])
+    # Check every Git destination before the first live write, including later actions.
+    from . import restore_git
+    for item in value['actions']:
+        payload = item.get('payload')
+        if payload and payload.get('git_expected'):
+            row = item['target'] or item['current']
+            root = Path(runtime['core']) / row['relative_path']
+            restore_git.preflight(root, item['current'], item['target'],
+                {'current_manifest': value['current'], 'target_manifest': value['target']}, payload)
     journal = restore_installed.Journal(job, runtime['core'], runtime['manager'], package_layout,
                                        [i['file_restore'] for i in value['actions'] if i.get('file_restore')])
     packages = []
@@ -382,6 +438,10 @@ def execute(job, value):
                              'operation': 'remove' if item['target'] is None or item['kind'] == 'configuration' and not item['target']['present'] else 'restore'})
             update(job, action_results=outcomes)
         progress(job, 'apply_finished', done=len(outcomes), total=len(value['actions']))
+        verification = verify_environment(value, runtime)
+        atomic_json(job / 'offline-verification.json', verification)
+        if verification['status'] != 'no_changes':
+            raise ValueError('Offline restore verification found residual differences')
         return 'applied'
     except Exception as exc:
         outcomes.append({'resource_id': item['resource_id'], 'kind': item['kind'], 'status': 'failed', 'error': str(exc)})
@@ -401,6 +461,21 @@ def execute(job, value):
             journal.rollback()
         except Exception as failure:
             failures.append(str(failure))
+        if not failures:
+            try:
+                rollback_value = dict(value, target=value['current'], comparison_mode='strict', actions=[])
+                verification = verify_environment(rollback_value, runtime)
+                from . import restore_git
+                for original in value['actions']:
+                    row = original.get('current')
+                    evidence = records.restore_state_evidence((row or {}).get('source', {}))
+                    if row and evidence['complete']:
+                        restore_git.verify(Path(runtime['core']) / row['relative_path'], evidence)
+                atomic_json(job / 'rollback-verification.json', verification)
+                if verification['status'] != 'no_changes':
+                    raise ValueError('Rollback state does not match the pre-restore environment')
+            except Exception as failure:
+                failures.append(str(failure))
         if not failures:
             outcomes = [{**r, 'status': 'rolled_back' if r['status'] == 'applied' else r['status'], 'rollback': 'completed'} for r in outcomes]
         update(job, status='failed_rollback' if failures else 'rolled_back', rollback_errors=failures, action_results=outcomes)
@@ -437,15 +512,14 @@ def reconnect(*, runtime=None, job_id=None, service_ready=False):
                 return update(job, status='partial', error='Original ComfyUI still running; staging retained')
         update(job, status='verifying')
         try:
-            # Report execution of the approved actions, not a newly scanned Diff.
             results = active.get('action_results', [])
             expected = {item['resource_id'] for item in value['actions']}
             applied = {item['resource_id'] for item in results if item.get('status') == 'applied'}
             success = active.get('outcome') == 'applied' and applied == expected and len(results) == len(expected)
-            final_plan = {'status': 'actions_applied' if success else 'actions_incomplete',
-                'read_only': True, 'environment_rescanned': False, 'blockers': [],
-                'action_results': results, 'expected_actions': len(expected),
-                'comparison_mode': value.get('comparison_mode', 'strict')}
+            final_plan = (read_json(job / 'rollback-verification.json') if active.get('outcome') == 'rolled_back'
+                          else verify_environment(value, runtime))
+            final_plan['action_results'] = results
+            success = success and final_plan['status'] == 'no_changes'
             atomic_json(job / 'verification.json', final_plan)
             if not success:
                 return update(job, status='failed_rolled_back' if active.get('outcome') == 'rolled_back' else 'partial',
@@ -454,8 +528,9 @@ def reconnect(*, runtime=None, job_id=None, service_ready=False):
             for name in ('payload', 'backup'):
                 material.remove_task_tree(job, job / name)
             return update(job, status='completed', differences=0, unverified=0,
-                message='Approved restore actions applied; no environment rescan performed.')
+                git_results=final_plan['git_results'], message='Restore verified: managed files and Git state match the historical record.')
         except Exception as exc:
+            atomic_json(job / 'verification-error.json', {'status': 'failed', 'error': str(exc)})
             return update(job, status='partial', error=str(exc), message='Verification/cleanup failed; not reported as success')
 
 

@@ -291,7 +291,7 @@ class ZipRestoreTests(CaptureFixture):
         binary.write_bytes(b'current')
         job, value = self.prepare(target)
         binary.write_bytes(b'user edit')
-        with self.assertRaisesRegex(ValueError, 'changed since preparation'):
+        with self.assertRaisesRegex(ValueError, 'changed after shutdown'):
             self.execute(job, value)
         self.assertEqual(binary.read_bytes(), b'user edit')
 
@@ -469,7 +469,10 @@ class ZipRestoreTests(CaptureFixture):
             binary.write_bytes(b'user edit just before write')
             original(journal, spec)
         with patch.object(installed, 'apply_package', side_effect=concurrent):
-            self.assertEqual(self.execute(job, value), 'rolled_back')
+            with self.assertRaisesRegex(ValueError, 'Rollback incomplete'):
+                self.execute(job, value)
+        self.assertEqual(restore.status(job.name, self.manager)['status'], 'failed_rollback')
+        self.assertTrue((job / 'backup').exists())
         self.assertEqual(binary.read_bytes(), b'user edit just before write')
 
     def test_handoff_accepts_zip_without_original_artifact_and_preserves_flags(self):

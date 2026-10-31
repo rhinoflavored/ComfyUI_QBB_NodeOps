@@ -2,6 +2,9 @@
 import importlib.metadata
 import json
 import platform
+import os
+import shutil
+import tempfile
 import re
 import subprocess
 import sys
@@ -47,13 +50,15 @@ def set_directory(raw):
             raise ValueError('Cannot change storage while recording')
         try:
             previous=str(directory())
+            if target == Path(previous).resolve():
+                return {'directory': previous, 'previous': previous, 'changed': False}
             target.mkdir(parents=True,exist_ok=True)
             with tempfile.TemporaryFile(dir=target) as probe:
                 probe.write(b'QBB storage check')
             temporary=SETTINGS.with_suffix('.tmp')
             temporary.write_text(json.dumps({'directory':str(target)},ensure_ascii=False),encoding='utf-8')
             temporary.replace(SETTINGS)
-            return {'directory':str(target),'previous':previous}
+            return {'directory':str(target),'previous':previous,'changed':True}
         finally:
             LOCK.release()
     finally:
@@ -90,6 +95,62 @@ def git(path, *args):
         raise ValueError('Git metadata unavailable')
     return result.stdout.strip()
 
+def git_restore_state(path):
+    """Versioned evidence; missing evidence in older records is never a branch hint."""
+    import base64
+    def raw(*args):
+        # diff --binary can refresh a smudged index despite --no-optional-locks.
+        # Keep observation and final verification physically read-only.
+        with tempfile.TemporaryDirectory(prefix='nodeops-git-index-') as temporary:
+            env = os.environ.copy()
+            index = Path(temporary) / 'index'
+            original = Path(git(path, 'rev-parse', '--absolute-git-dir')) / 'index'
+            if original.exists():
+                shutil.copyfile(original, index)
+            env['GIT_INDEX_FILE'] = str(index)
+            result = subprocess.run([require_git(), '--no-optional-locks', '-c', 'core.fsmonitor=false',
+                '-c', 'core.hooksPath=', '-C', str(path), *args], capture_output=True, timeout=30, env=env,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if result.returncode:
+                raise ValueError('Git restore-state capture failed')
+            return result.stdout
+    head = git(path, 'rev-parse', 'HEAD')
+    try:
+        branch = git(path, 'symbolic-ref', '-q', 'HEAD')
+    except ValueError:
+        branch = None
+    upstream = None
+    if branch:
+        value = git(path, 'for-each-ref', '--format=%(upstream)', branch)
+        upstream = value or None
+    checkout_config = {}
+    for key, default in (('core.autocrlf', 'false'), ('core.eol', 'native')):
+        try:
+            checkout_config[key] = git(path, 'config', '--default', default, '--get', key)
+        except ValueError:
+            checkout_config[key] = default
+    result = {'version': 1, 'complete': True, 'commit': head,
+              'head_mode': 'branch' if branch else 'detached', 'branch_ref': branch,
+              'upstream_ref': upstream, 'encoding': 'base64', 'checkout_config': checkout_config,
+              'status_porcelain_z': base64.b64encode(raw('status', '--porcelain=v1', '-z', '--untracked-files=all')).decode('ascii'),
+              'index_entries_z': base64.b64encode(raw('ls-files', '--stage', '-z')).decode('ascii'),
+              'staged_patch': base64.b64encode(raw('diff', '--cached', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', 'HEAD', '--')).decode('ascii'),
+              'unstaged_patch': base64.b64encode(raw('diff', '--binary', '--full-index', '--no-ext-diff', '--no-textconv', '--')).decode('ascii'),
+              'untracked_contents': 'covered_only_by_selected_file_snapshot_policy'}
+    if git(path, 'rev-parse', 'HEAD') != head:
+        raise ValueError('Git HEAD changed during capture')
+    return result
+
+
+def restore_state_evidence(source):
+    """Old records remain readable without inventing a target branch."""
+    value = source.get('git_state')
+    if not isinstance(value, dict) or value.get('version') != 1 or not value.get('complete'):
+        return {'version': 1, 'complete': False, 'head_mode': 'unknown',
+                'branch_ref': None, 'upstream_ref': None, 'reason': 'git_state_not_recorded'}
+    return value
+
+
 def repository(path):
     row = {'name': path.name, 'path': str(path), 'kind': 'local', 'commit': '',
            'branch': '', 'url': '', 'dirty': None}
@@ -98,7 +159,8 @@ def repository(path):
         return row
     row['kind'] = 'git'
     try:
-        row['commit'] = git(path, 'rev-parse', 'HEAD')
+        row['git_state'] = git_restore_state(path)
+        row['commit'] = row['git_state']['commit']
         row['dirty'] = bool(git(path, 'status', '--porcelain', '--untracked-files=normal'))
         try:
             row['branch'] = git(path, 'symbolic-ref', '--short', '-q', 'HEAD')
@@ -111,6 +173,7 @@ def repository(path):
         if row['dirty']:
             row['warning'] = 'Uncommitted/untracked files detected; their contents are NOT saved.'
     except (OSError, ValueError, subprocess.TimeoutExpired):
+        row['git_state'] = {'version': 1, 'complete': False, 'head_mode': 'unknown', 'reason': 'capture_failed'}
         row['warning'] = 'Git inspection failed; this entry is incomplete.'
     try:
         tree = git(path, 'ls-files', '--stage')

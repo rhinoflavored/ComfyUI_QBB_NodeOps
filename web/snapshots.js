@@ -49,7 +49,7 @@ export function renderSnapshots(host,left,right,options={}){
  const captureOptions=()=>({mode:'auto',large_files:'include',on_error:'strict',core_dirs:[]});
  const advanced=el('details','','qv-capture-help');advanced.append(el('summary',tr('高级选项 · 大文件处理','Advanced · Large files')),large);
  advanced.hidden=true;errorLabel.hidden=true;scopePanel.append(advanced);
- function controls(){save.disabled=working||externalBusy||!previewData?.can_save||previewExpired()||!acknowledgement.checked||(purpose.value.endsWith(':after')&&!related.value);previewButton.disabled=working||externalBusy;purpose.disabled=related.disabled=errorPolicy.disabled=mode.disabled=large.disabled=acknowledgement.disabled=working;ackLabel.hidden=!previewData;saveHint.hidden=!!previewData;createToggle.disabled=working||externalBusy;}
+ function controls(){save.disabled=working||externalBusy||!previewData?.can_save||previewExpired()||!acknowledgement.checked||(purpose.value.endsWith(':after')&&!related.value);previewButton.disabled=working||externalBusy;purpose.disabled=related.disabled=errorPolicy.disabled=mode.disabled=large.disabled=acknowledgement.disabled=working;ackLabel.hidden=!previewData;saveHint.hidden=!!previewData;createToggle.disabled=working||externalBusy;updateStorageControls();}
  function invalidate(){clearTimeout(previewTimer);previewData=null;previewDeadline=0;acknowledgement.checked=false;previewPanel.replaceChildren();controls();}
  function updatePreviewValidity(){
    clearTimeout(previewTimer);if(!root.isConnected||!previewData)return;
@@ -89,7 +89,7 @@ export function renderSnapshots(host,left,right,options={}){
  }
  errorPolicy.onchange=()=>{invalidate();previewButton.onclick();};
  const save=btn(tr('确认保存记录','Confirm save'),create);save.classList.add('qbb-lh-btn-primary');
- const previewStep=el('section','','qv-capture-step qv-preview-step');previewStep.append(el('h4',tr('1 · 预览内容与空间','1 · Preview content and space')),el('p',tr('检查文件清单、排除项和所需空间后，再确认保存。','Review files, exclusions and required space before saving.'),'qv-step-description'),previewButton,previewPanel);
+ const previewStep=el('section','','qv-capture-step qv-preview-step');const previewHeading=el('div','','qv-preview-heading');const previewReview=el('div');previewReview.append(el('h4',tr('1 · 预览内容与空间','1 · Preview content and space')),el('p',tr('检查文件清单、排除项和所需空间后，再确认保存。','Review files, exclusions and required space before saving.'),'qv-step-description'));previewHeading.append(previewReview,previewButton);previewStep.append(previewHeading,previewPanel);
  const saveHint=el('p',tr('先预览保存内容，核对后即可保存。','Preview the capture first, then review and save.'),'qv-save-hint');
  const saveStep=el('section','','qv-capture-step qv-save-step');const saveReview=el('div');saveReview.append(el('h4',tr('2 · 确认并保存','2 · Confirm and save')),saveHint,ackLabel);saveStep.append(saveReview,save);
  const nameLabel=el('label','','qv-name-field');nameLabel.append(el('span',tr('记录备注','Record label')),name);name.placeholder=tr('例如：升级 Torch 前（可选）','e.g. before updating Torch (optional)');
@@ -97,15 +97,29 @@ export function renderSnapshots(host,left,right,options={}){
  const captureGrid=el('div','','qv-capture-grid');captureGrid.append(previewStep);
  composer.append(composerHeading,nameLabel,scopeNote,mode,purpose,related,scopePanel,captureGrid,saveStep);
  purpose.hidden=true;
- composer.onsubmit=e=>{e.preventDefault();create();};root.append(composer);controls();
+ composer.onsubmit=e=>{e.preventDefault();create();};root.append(composer);
  const status=el('p','','qv-status');status.setAttribute('role','status');root.append(status);
  const captureTask=el('section','','qv-task qv-capture-task');previewStep.insertBefore(captureTask,previewPanel);
  const saveTask=el('section','','qv-task qv-capture-task');composer.append(saveTask);
- const restoreResume=btn(tr('查看恢复任务','View restore task'),()=>openAction({id:restoreResume.recordId,schema:4,label:restoreResume.label},'restore'));restoreResume.hidden=true;root.append(restoreResume);
- const storage=el('details','','qv-help');storage.append(el('summary',tr('保存位置','Storage location')));
- const storagePath=el('input');storagePath.className='qbb-stretch';storagePath.setAttribute('aria-label',tr('版本记录保存文件夹','Version records folder'));
- const storageRow=el('div','','qv-path-picker');storage.append(storageRow);storageRow.append(el('span',tr('记录目录','Records folder')),storagePath,btn(tr('浏览文件夹','Browse folders'),async()=>{try{const r=await api.fetchApi('/qbb_nodeops/instances/choose-folder',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(!r.ok)throw Error(d.error);if(d.path)storagePath.value=d.path;}catch(e){status.textContent=e.message;}}));storage.append(btn(tr('保存位置','Save location'),async()=>{try{const result=await request('/storage',{directory:storagePath.value.trim()});invalidate();await refresh();status.textContent=tr('已切换保存位置。旧记录仍在：','Storage changed. Old records remain in: ')+result.previous;}catch(e){status.textContent=e.message;}}));
- request('/storage').then(d=>{storagePath.value=d.directory;}).catch(e=>{status.textContent=e.message;});
+ const storage=el('details','','qv-help');storage.append(el('summary',tr('记录存储目录','Record storage directory')));
+ let currentStorage='',storageBusy=false;
+ const storageCurrent=el('p',tr('正在读取当前目录…','Loading current directory…'),'qv-muted qv-storage-current');
+ const storageNote=el('p',tr('切换后，新记录将保存到所选目录，列表也会显示该目录中的记录。现有记录不会自动搬迁或删除。','New records and the list will use the selected directory. Existing records are not moved or deleted.'),'qv-muted');
+ const storagePath=el('input');storagePath.className='qbb-stretch';storagePath.disabled=true;storagePath.setAttribute('aria-label',tr('记录存储目录','Record storage directory'));
+ const storageKey=value=>{const p=value.trim().split(String.fromCharCode(92)).join('/').replace(/\/+$/,'');return /^[a-z]:/i.test(p)?p.toLowerCase():p;};
+ function updateStorageControls(){storageApply.disabled=storageBusy||working||externalBusy||!currentStorage||!storagePath.value.trim()||storageKey(storagePath.value)===storageKey(currentStorage);storageBrowse.disabled=storagePath.disabled=storageBusy||working||externalBusy||!currentStorage;}
+ storagePath.oninput=updateStorageControls;
+ const storageBrowse=btn(tr('选择文件夹…','Choose folder…'),async()=>{try{const r=await api.fetchApi('/qbb_nodeops/instances/choose-folder',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(!r.ok)throw Error(d.error);if(d.path){storagePath.value=d.path;updateStorageControls();}}catch(e){status.textContent=e.message;}});
+ const storageApply=btn(tr('应用目录','Apply directory'),async()=>{
+   if(storageApply.disabled)return;
+   const selected=storagePath.value.trim();storageBusy=true;updateStorageControls();
+   try{const result=await request('/storage',{directory:selected});currentStorage=result.directory;storagePath.value=currentStorage;storageCurrent.textContent=tr('当前使用：','Currently using: ')+currentStorage;
+     if(result.changed===false){status.textContent=tr('目录未变化，无需应用。','Directory unchanged; nothing to apply.');return;}
+     invalidate();await refresh();status.textContent=tr('已切换记录目录。原有记录仍保留在：','Record directory changed. Existing records remain in: ')+result.previous;
+   }catch(e){status.textContent=e.message;}finally{storageBusy=false;updateStorageControls();}
+ });storageApply.disabled=storageBrowse.disabled=true;controls();
+ const storageRow=el('div','','qv-path-picker qv-storage-path-picker');storageRow.append(storagePath,storageBrowse,storageApply);storage.append(storageCurrent,storageNote,storageRow);
+ request('/storage').then(d=>{currentStorage=d.directory;storagePath.value=currentStorage;storageCurrent.textContent=tr('当前使用：','Currently using: ')+currentStorage;updateStorageControls();}).catch(e=>{storageCurrent.textContent=tr('无法读取当前目录。','Could not load the current directory.');status.textContent=e.message;});
  const toolbar=el('div','','qv-toolbar');const count=el('span');const search=el('input');search.type='search';search.placeholder=tr('搜索备注或记录编号','Search labels or IDs');search.setAttribute('aria-label',search.placeholder);search.oninput=draw;toolbar.append(count,search,btn(tr('刷新','Refresh'),()=>refresh(true)));root.append(toolbar);
 
  storage.classList.add('qv-storage-top');root.insertBefore(storage,toolbar);
@@ -114,7 +128,7 @@ export function renderSnapshots(host,left,right,options={}){
    relatedOptions();controls();
    list.replaceChildren();count.textContent=tr('历史记录 · ','History · ')+items.length+' '+tr('份记录','records');
    const visible=items.filter(i=>((i.label||'')+' '+i.id).toLowerCase().includes(search.value.toLowerCase()));
-   if(!visible.length)list.append(el('p',items.length?tr('没有匹配的记录，请尝试其他关键词。','No matching records. Try another search.'):tr('暂无版本记录。创建一份记录，为下一次环境调整保留检查点。','No records yet. Create a checkpoint before your next environment change.'),'qv-empty'));
+   if(!visible.length)list.append(el('p',items.length?tr('没有匹配的记录，请尝试其他关键词。','No matching records. Try another search.'):tr('暂无版本记录，点击“创建记录”保存当前版本，为下次环境调整保留检查点。','No records yet. Click “Create record” to save the current version as a checkpoint before your next environment change.'),'qv-empty'));
    for(const item of visible){
      const row=el('article','','qv-record-card');
      const top=el('div','','qv-row');
@@ -147,7 +161,6 @@ export function renderSnapshots(host,left,right,options={}){
      bottom.append(actions);row.append(top,time,coverage,sizeNote,bottom);list.append(row);
      if(checkpoint?.phase==='after'&&!items.some(i=>i.id===checkpoint.before_record_id))metadataMissing(row);
    }
-   if(!visible.length)list.append(el('p',items.length?tr('没有匹配的记录','No matching records'):tr('还没有记录，点击“创建记录”保存当前版本。','No records yet. Create a record to save the current version.'),'qv-empty'));
  }
  async function deleteRecord(item){
    if(working||externalBusy)return;
@@ -206,15 +219,16 @@ export function renderSnapshots(host,left,right,options={}){
    if(previewExpired()){updatePreviewValidity();return;}
    if(working||save.disabled)return;
    working=true;controls();status.textContent=tr('正在保存，请勿修改文件或退出 ComfyUI。','Saving; do not edit files or exit ComfyUI.');
-   try{composer.append(saveTask);const task=await runCaptureTask(saveTask,'create',{label:name.value,options:captureOptions(),preview_id:previewData.preview_id,confirmed:true},tr);if(task?.status==='completed'){await refresh(true);if(!embedded){composer.hidden=true;createToggle.setAttribute('aria-expanded','false');}name.value='';status.textContent='';captureDone(task);}else if(task)status.textContent=captureError(task.error)||tr('未确认保存完成','Save completion unconfirmed');}
+   try{composer.append(saveTask);const task=await runCaptureTask(saveTask,'create',{label:name.value,options:captureOptions(),preview_id:previewData.preview_id,confirmed:true},tr);if(task?.status==='completed'){await refresh(true);if(!embedded){composer.hidden=true;createToggle.setAttribute('aria-expanded','false');}name.value='';status.textContent='';captureDone(task);}else if(task){status.textContent='';captureFailed(task,saveTask);}}
    catch(e){status.textContent=captureError(e.message);}
    finally{working=false;invalidate();}
  }
  function captureDone(task){root.append(saveTask);renderCaptureTask(saveTask,task,tr);saveTask.append(btn(tr('完成','Done'),()=>{saveTask.replaceChildren();rememberTask('capture-dismissed',task.id);}));}
- function restoreNotice(task){restoreResume.hidden=!task?.id;restoreResume.recordId=task?.record_id;restoreResume.label=task?.target_label||'';if(task?.id)rememberTask('restore',task.id);}
+ function captureFailed(task,target){renderCaptureTask(target,task,tr);target.append(btn(tr('关闭提示','Dismiss'),()=>{target.replaceChildren();status.textContent='';rememberTask('capture-dismissed',task.id);}));}
+ function restoreNotice(task){if(task?.id)rememberTask('restore',task.id);}
  async function reconnectTasks(){
    let claimed=false;
-   try{const task=await taskRequest('/record-tasks');if(working||!root.isConnected||task.status==='idle'||task.id===rememberedTask('capture-dismissed'))return;if(task.status==='completed'){if(task.action==='create')captureDone(task);return;}claimed=true;working=true;composer.hidden=false;previewStep.insertBefore(captureTask,previewPanel);controls();const target=task.action==='create'?saveTask:captureTask;if(task.action==='create')composer.append(saveTask);const result=await watchCaptureTask(target,task.id,tr);if(result?.status==='completed'){if(result.action==='preview'){composer.hidden=false;showPreview(result.result);}else{captureDone(result);await refresh(true);}}}
+   try{const task=await taskRequest('/record-tasks');if(working||!root.isConnected||task.status==='idle'||task.id===rememberedTask('capture-dismissed'))return;if(task.status==='completed'){if(task.action==='create')captureDone(task);return;}if(!['queued','running'].includes(task.status))return;claimed=true;working=true;composer.hidden=false;previewStep.insertBefore(captureTask,previewPanel);controls();const target=task.action==='create'?saveTask:captureTask;if(task.action==='create')composer.append(saveTask);const result=await watchCaptureTask(target,task.id,tr);if(result?.status==='completed'){if(result.action==='preview'){composer.hidden=false;showPreview(result.result);}else{captureDone(result);await refresh(true);}}else if(result){captureFailed(result,target);}}
    catch(e){if(root.isConnected)captureTask.append(el('p',tr('无法重连创建任务：','Cannot reconnect capture task: ')+e.message,'qv-warning'));}
    finally{if(claimed){working=false;controls();}}
  }

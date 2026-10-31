@@ -1,11 +1,12 @@
 // Offline DOM + mocked transport; no writes to any real environment.
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 class Element{
- constructor(tag){this.tag=tag;this.children=[];this.isConnected=true;this.checked=false;this.disabled=false;this.classList={add(){}};}
+ constructor(tag){this.tag=tag;this.children=[];this.isConnected=true;this.checked=false;this.disabled=false;this.classList={add(){},toggle(){}};}
  set textContent(value){this.text=String(value);this.children=[];}get textContent(){return this.text||'';}
  append(...nodes){for(const n of nodes){n.parent=this;this.children.push(n);}}
  replaceChildren(...nodes){this.children=[];this.append(...nodes);}
  setAttribute(key,value){this[key]=value;}
+ removeAttribute(key){delete this[key];}
 }
 const all=n=>[n,...(n.children||[]).flatMap(all)],text=n=>all(n).map(x=>x.textContent||x.text||'').join('\n');
 const find=(host,value)=>all(host).find(n=>n.textContent===value||n['aria-label']===value);
@@ -16,6 +17,7 @@ function setup(){
   localStorage:{getItem:k=>saved.get(k),setItem:(k,v)=>saved.set(k,v),removeItem:k=>saved.delete(k)},
   api:{fetchApi:async(url,options)=>{const body=options.body?JSON.parse(options.body):undefined;calls.push({url,body});const data=await transport(url,body);return{ok:true,json:async()=>data};}},
   setTimeout:fn=>{timers.set(++seq,fn);return seq;},clearTimeout:id=>timers.delete(id),
+  reviewedMode:()=> 'strict',clearReviewedComparisons(){},requestStatePlan:(request,id)=>request('/'+id+'/recovery-plan'),
   renderStatePlan:(host,plan)=>host.append(new Element('diff-details'))};
  vm.createContext(context);
  for(const file of ['task-view.js','current-restore.js']){
@@ -28,15 +30,15 @@ function setup(){
 const tr=(a,b)=>a;
 const plan={status:'changes_proposed',fingerprint:'frozen-review',actions:[{resource_id:'plugin:Added'}],blockers:[]};
 const prepared={id:'a'.repeat(32),record_id:'target',status:'prepared',plan_hash:'plan-hash',plan,target_label:'Target'};
-const verified={status:'no_changes',blockers:[],diff:{state:'matched',change_count:0,unverified_count:0}};
+const verified={status:'no_changes',environment_rescanned:true,git_results:[],blockers:[],diff:{state:'matched',change_count:0,unverified_count:0,blocked_resources:0}};
 (async()=>{
  {
   for(const notice of ['comparison_incomplete']){
    const env=setup(),host=new Element('host');
    env.route(async url=>url.endsWith('/recovery-plan')?{...plan,execution_ready:false,execution_notice:notice}:{status:'idle'});
    env.context.mountCurrentRestore(host,'target',tr);await tick();await tick();
-   assert.equal(find(host,'准备恢复材料'),undefined);assert.equal(env.calls.filter(c=>c.url.endsWith('/prepare')).length,0);
-   assert.ok(text(host).includes('信息不完整'));
+   assert.equal(env.calls.filter(c=>c.url.endsWith('/prepare')).length,0);
+   assert.ok(text(host).includes('恢复材料状态'));
   }
  }
  {
@@ -59,10 +61,10 @@ const verified={status:'no_changes',blockers:[],diff:{state:'matched',change_cou
  {
   const {context}=setup(),host=new Element('host');
   for(const status of ['partial','failed_rollback','failed_rolled_back','interrupted','preparation_failed','handoff_failed','completed']){
-   context.renderRestoreResult(host,{...prepared,status,action_results:[]},tr);assert.ok(text(host).includes('环境未完全恢复'));assert.ok(!text(host).includes('受管理环境状态恢复完成'));
+   context.renderRestoreResult(host,{...prepared,status,action_results:[]},tr);assert.ok(text(host).includes('环境未完全恢复'));assert.ok(!text(host).includes('恢复计划已执行'));
   }
   const success={...prepared,status:'completed',outcome:'applied',verification:verified,action_results:[{resource_id:'plugin:a',kind:'plugin',status:'applied',operation:'remove'}]};
-  assert.equal(context.verifiedRestore(success),true);context.renderRestoreResult(host,success,tr);assert.ok(text(host).includes('受管理环境状态恢复完成'));assert.ok(text(host).includes('移除插件 · 1'));assert.ok(text(host).includes('不保证 Python 字节级一致性'));
+  assert.equal(context.verifiedRestore(success),true);context.renderRestoreResult(host,success,tr);assert.ok(text(host).includes('恢复计划已执行'));assert.ok(text(host).includes('移除插件 · 1'));assert.ok(text(host).includes('不保证 Python 字节级一致性'));
   assert.equal(context.verifiedRestore({...success,verification:{...verified,blockers:[{reason:'unknown'}]}}),false);
   assert.equal(context.verifiedRestore({...success,outcome:'rolled_back'}),false);
   const results=new Element('host');context.renderActionResults(results,Array.from({length:486},(_,i)=>({resource_id:'package:'+i,status:'rolled_back'})),tr);
@@ -82,11 +84,11 @@ const verified={status:'no_changes',blockers:[],diff:{state:'matched',change_cou
   let prepare=find(host,'准备恢复材料');assert.equal(prepare.disabled,true);await prepare.onclick();assert.equal(env.calls.filter(c=>c.url.endsWith('/prepare')).length,0);
   const trust=find(host,'确认快照可信与操作范围');trust.checked=true;trust.onchange();assert.equal(prepare.disabled,false);
   await prepare.onclick();await tick();assert.equal(env.calls.filter(c=>c.url.endsWith('/prepare')).length,1);assert.equal(env.calls.find(c=>c.url.endsWith('/prepare')).body.allow_network,false);
-  const start=find(host,'停止并恢复当前实例'),ack=find(host,'确认停机恢复当前实例');assert.equal(start.disabled,true);assert.equal(ack.checked,false);
+  const start=find(host,'开始恢复（需手动关闭 ComfyUI）'),ack=find(host,'确认停机恢复当前实例');assert.equal(start.disabled,true);assert.equal(ack.checked,false);
   await start.onclick();assert.equal(env.calls.filter(c=>c.url.endsWith('/start')).length,0);
   ack.checked=true;ack.onchange();const a=start.onclick(),b=start.onclick();await Promise.all([a,b]);assert.equal(env.calls.filter(c=>c.url.endsWith('/start')).length,1);
-  offline=true;await env.pump();assert.ok(text(host).includes('等待服务重连'));assert.ok(text(host).includes('不会重新提交恢复'));assert.ok(!text(host).includes('受管理环境状态恢复完成'));
-  offline=false;state={...prepared,status:'completed',outcome:'applied',verification:verified};await env.pump();assert.ok(text(host).includes('受管理环境状态恢复完成'));assert.equal(env.calls.filter(c=>c.url.endsWith('/start')).length,1);
+  offline=true;await env.pump();assert.ok(text(host).includes('等待手动关闭 / 重启 ComfyUI'));assert.ok(text(host).includes('不会重新提交恢复'));assert.ok(!text(host).includes('恢复计划已执行'));
+  offline=false;state={...prepared,status:'completed',outcome:'applied',verification:verified};await env.pump();assert.ok(text(host).includes('恢复计划已执行'));assert.equal(env.calls.filter(c=>c.url.endsWith('/start')).length,1);
   close();assert.equal(env.timers.size,0);
  }
  {
@@ -94,15 +96,15 @@ const verified={status:'no_changes',blockers:[],diff:{state:'matched',change_cou
   env.context.mountCurrentRestore(host,'target',tr);await tick();await tick();assert.ok(text(host).includes('存在阻碍'));assert.equal(find(host,'准备恢复材料'),undefined);assert.equal(env.calls.filter(c=>c.url.endsWith('/start')||c.url.endsWith('/prepare')).length,0);
  }
  {
-  const env=setup(),host=new Element('host');env.route(async()=>prepared);env.context.mountCurrentRestore(host,'target',tr);await tick();await tick();assert.equal(find(host,'停止并恢复当前实例').disabled,true);assert.equal(env.calls.filter(c=>c.body).length,0);
+  const env=setup(),host=new Element('host');env.route(async()=>prepared);env.context.mountCurrentRestore(host,'target',tr);await tick();await tick();assert.equal(find(host,'开始恢复（需手动关闭 ComfyUI）').disabled,true);assert.equal(env.calls.filter(c=>c.body).length,0);
  }
  {
-  const env=setup(),host=new Element('host');env.route(async()=>({...prepared,plan:undefined}));env.context.mountCurrentRestore(host,'target',tr);await tick();await tick();assert.equal(find(host,'停止并恢复当前实例'),undefined);assert.ok(text(host).includes('旧任务没有可供复核的冻结计划'));
+  const env=setup(),host=new Element('host');env.route(async()=>({...prepared,plan:undefined}));env.context.mountCurrentRestore(host,'target',tr);await tick();await tick();assert.equal(find(host,'开始恢复（需手动关闭 ComfyUI）'),undefined);assert.ok(text(host).includes('旧任务没有可供复核的冻结计划'));
  }
  {
   const env=setup(),host=new Element('host');let rejected=false;
   env.route(async url=>{if(url.endsWith('/recovery-plan'))return plan;if(url.endsWith('/prepare')){rejected=true;const error=Error('stale fingerprint');error.status=409;throw error;}return rejected?{...prepared,record_id:'older',status:'completed',outcome:'applied',verification:verified}:{status:'idle'};});
-  env.context.mountCurrentRestore(host,'target',tr);await tick();await tick();const trust=find(host,'确认快照可信与操作范围');trust.checked=true;trust.onchange();await find(host,'准备恢复材料').onclick();await env.pump();assert.ok(text(host).includes('stale fingerprint'));assert.ok(!text(host).includes('受管理环境状态恢复完成'));assert.equal(env.timers.size,0);
+  env.context.mountCurrentRestore(host,'target',tr);await tick();await tick();const trust=find(host,'确认快照可信与操作范围');trust.checked=true;trust.onchange();await find(host,'准备恢复材料').onclick();await env.pump();assert.ok(text(host).includes('stale fingerprint'));assert.ok(!text(host).includes('恢复计划已执行'));assert.equal(env.timers.size,0);
  }
  {
   const env=setup(),host=new Element('host');let taskId;

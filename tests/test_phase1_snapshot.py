@@ -283,6 +283,7 @@ class Phase1Tests(CaptureFixture):
             self.assertEqual(result.returncode, 0, result.stderr)
             return result.stdout.strip()
         git('init')
+        git('config', 'core.autocrlf', 'false')
         git('config', 'user.name', 'Fixture')
         git('config', 'user.email', 'fixture@example.invalid')
         git('add', '.')

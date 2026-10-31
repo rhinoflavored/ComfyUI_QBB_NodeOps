@@ -82,7 +82,10 @@ def signature(info):
     # They are not real Windows permission changes; retain read/write bits.
     mode=stat.S_IMODE(info.st_mode)
     if os.name=='nt':mode &= ~0o111
-    return [info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino, mode]
+    # Windows stat/fstat can report different ctime semantics (creation vs change).
+    # Size, modification time and file identity remain checked on both handles.
+    change_time = 0 if os.name == 'nt' else info.st_ctime_ns
+    return [info.st_size, info.st_mtime_ns, change_time, info.st_ino, mode]
 
 
 def scan(source, store, core=False, large_files='exclude', core_dirs=None, runtime_files=False, managed_v1=False, tracked_configs=None, read_only=False):

@@ -167,6 +167,12 @@ def tree_evidence(scan):
 
 
 def retrievable_git(path, metadata, scan):
+    # Text conversion can make clean working bytes differ from Git blobs.
+    # Save exact files instead of assuming a future checkout reproduces them.
+    config = metadata.get('git_state', {}).get('checkout_config', {})
+    if config.get('core.autocrlf', 'false').lower() != 'false' or config.get('core.eol') == 'crlf':
+        return False
+
     if metadata.get('kind') != 'git' or not metadata.get('url') or not re.fullmatch('[a-fA-F0-9]{40,64}', metadata.get('commit', '')):
         return False
     if metadata.get('dirty') is not False or metadata.get('has_submodules') or metadata.get('submodule_error'):
@@ -235,7 +241,7 @@ def scan_environment(core=None, plugin_roots=None, manager=None, distributions=N
             row.update(managed=False, recoverability=recovery('unrestorable', 'external_or_linked_resource_record_only'))
             continue
         metadata = records.repository(path)
-        row['source'] = {k: metadata[k] for k in ('kind', 'url', 'commit', 'branch', 'dirty', 'has_submodules') if k in metadata}
+        row['source'] = {k: metadata[k] for k in ('kind', 'url', 'commit', 'branch', 'dirty', 'has_submodules', 'git_state') if k in metadata}
         tracked_configs = []
         if metadata.get('kind') == 'git':
             try:
@@ -328,9 +334,28 @@ def options(value=None):
     return {'mode': 'auto', 'large_files': 'include', 'core_dirs': [], 'on_error': 'strict'}
 
 
+def identity_data(record, captures):
+    value = copy.deepcopy({k: v for k, v in record.items() if k not in ('id', 'created', 'label', 'statistics', 'artifacts')})
+    for row in value['resources']:
+        if row.get('protected'):
+            # The manager writes task journals while capturing. It is explicitly
+            # outside restoration scope, so its changing Git status is not evidence
+            # that managed environment content changed.
+            row['source'] = {'kind': 'protected_manager'}
+    return {'record': value, 'scans': {k: v[1] for k, v in captures.items()}}
+
+
 def identity(record, captures):
-    value = {k: v for k, v in record.items() if k not in ('id', 'created', 'label', 'statistics', 'artifacts')}
-    return digest({'record': value, 'scans': {k: v[1] for k, v in captures.items()}})
+    return digest(identity_data(record, captures))
+
+
+def changed_resources(before, after):
+    old = {row['id']: row for row in before['record']['resources']}
+    new = {row['id']: row for row in after['record']['resources']}
+    return sorted(key for key in old.keys() | new.keys()
+                  if digest(old.get(key)) != digest(new.get(key))
+                  or digest(before['scans'].get(key)) != digest(after['scans'].get(key)))
+
 
 
 def preview(value=None):
@@ -381,6 +406,7 @@ def create(label='', value=None, preview_id=None):
         if reviewed.get('store') != str(records.directory().resolve()):
             raise ValueError('Storage changed since preview; preview again')
         record, captures = reviewed['record'], reviewed['captures']
+        before_data = identity_data(record, captures)
         record.update(id=uuid.uuid4().hex, created=time.time(), label=str(label)[:120])
         before = reviewed['digest']
         store = records.directory()
@@ -443,7 +469,9 @@ def create(label='', value=None, preview_id=None):
         with record_tasks.phase('verify_environment'):
             after_record, after_captures = scan_environment(label=label)
         if identity(after_record, after_captures) != before:
-            raise ValueError('Environment changed during capture; snapshot not published')
+            changed = changed_resources(before_data, identity_data(after_record, after_captures))
+            detail = ', '.join(changed[:12]) if changed else 'runtime or capture scope'
+            raise ValueError('Environment changed during capture; snapshot not published. Changed resources: ' + detail)
         record['statistics'] = {**space, 'plugins': sum(r['kind'] == 'plugin' for r in record['resources']),
                                 'packages': sum(r['kind'] == 'package' for r in record['resources']),
                                 'saved_resources': len({r['id'] for r in record['resources'] if r.get('artifact_ref') or r.get('archive_ref')}),

@@ -24,7 +24,7 @@ const restoreCalls=[];
 let previewOk=true;
 let now=1700000000000;
 const timers=new Map();let timerId=0;
-let failCapture=false;
+let failCapture=false;let resumedTask={status:'idle'};const remembered=new Map();
 let nextScanDelay=0;
 const context={
   Date:class extends Date {static now(){return now;}},
@@ -34,14 +34,14 @@ const context={
     let data;
     if(url.endsWith('/preview'))data={preview_id:'preview',expires_in:1800,expires_at:(now+1800000)/1000,can_save:previewOk,files:1,bytes_upper_bound:3,free_bytes:999999,required_bytes:16777216,space:{new_bytes:0,reused_bytes:3},items:[{name:'core',method:'snapshot',files:1,bytes:3,skipped:[{path:'external',reason:'link/reparse point'}],errors:[]}],errors:previewOk?[]:['unreadable']};
     else if(url.endsWith('/archive/remove-preview'))throw Error('Deletion must not preflight');
+    else if(url.endsWith('/storage'))data={directory:body?body.directory:'C:/records',previous:'C:/records',changed:!!body};
     else if(body)data={id:'record'};
-    else if(url.endsWith('/storage'))data={directory:'store'};
     else data={items:[{id:'old',label:'Legacy',created:1,operation_checkpoint:{operation:'update',phase:'before'},content_summary:{scopes:{code:{status:'metadata_only'}},sizes:{logical_bytes:0,unique_referenced_bytes:0}}},{id:'new',label:'Captured',created:2,operation_checkpoint:{operation:'update',phase:'after',before_record_id:'old'},content_summary:{scopes:{code:{status:'complete_within_policy'},user:{status:'captured'},models:{status:'not_selected'}},sizes:{logical_bytes:1024,unique_referenced_bytes:512}}},{id:'unknown',schema:4,created:3}],running:false};
     return {ok:true,json:async()=>data};
   }},
-  isChineseLocale:()=>true,mountRebuild(){},loadStatePlan(host,request,id){planCalls.push(id);},mountRecordArchives(host,request,refresh,tr,item){assert.equal(item,undefined,'Record cards must not mount backup/removal controls');},setTimeout(){return 1;},clearTimeout(){},URL,Blob,
+  makeDialogDraggable(){return()=>{};},isChineseLocale:()=>true,mountRebuild(){},loadStatePlan(host,request,id){planCalls.push(id);},mountRecordArchives(host,request,refresh,tr,item){assert.equal(item,undefined,'Record cards must not mount backup/removal controls');},setTimeout(){return 1;},clearTimeout(){},URL,Blob,
   mountCurrentRestore(host,id){restoreCalls.push(id);return()=>{};},
-  taskRequest:async()=>({status:'idle'}),rememberTask(){},rememberedTask(){return null;},renderCaptureTask(){},watchCaptureTask(){throw Error('No running task in fixture');},
+  taskRequest:async()=>resumedTask,rememberTask(kind,id){remembered.set(kind,id);},rememberedTask(kind){return remembered.get(kind)||null;},renderCaptureTask(host,task,tr){host.replaceChildren();if(task.error){const error=new Element('p');error.textContent=task.error==='Preview again before saving'?tr('预览已过期或失效，请重新预览后确认保存。','Preview expired'):task.error;host.append(error);}},watchCaptureTask(){throw Error('No running task in fixture');},
   runCaptureTask:async(host,action,payload)=>{if(action==='create'&&failCapture)return{status:'failed',error:'Preview again before saving'};if(action==='preview'){now+=nextScanDelay;nextScanDelay=0;}const response=await context.api.fetchApi('/qbb_nodeops/version-records'+(action==='preview'?'/preview':''),{body:JSON.stringify(payload)});return{status:'completed',action,result:await response.json()};},
 };
 context.setTimeout=fn=>{timers.set(++timerId,fn);return timerId;};
@@ -56,9 +56,17 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 (async()=>{
   await tick();
   const taskPanel=all(host).find(n=>n.className==='qv-task qv-capture-task');assert.ok(taskPanel);assert.ok(all(host).find(n=>n.className==='qv-capture-step qv-preview-step').children.includes(taskPanel));
-  const storageRow=all(host).find(n=>n.className==='qv-path-picker');
-  assert.deepEqual(storageRow.children.map(n=>n.tag),['span','input','button']);
-  assert.equal(storageRow.children[2].textContent,'浏览文件夹');
+  const storageRow=all(host).find(n=>n.className==='qv-path-picker qv-storage-path-picker');
+  assert.deepEqual(storageRow.children.map(n=>n.tag),['input','button','button']);
+  assert.equal(storageRow.children[1].textContent,'选择文件夹…');
+  const input=storageRow.children[0],apply=storageRow.children[2];
+  assert.equal(apply.textContent,'应用目录');assert.equal(apply.disabled,true);
+  const requests=calls.filter(c=>c.url.endsWith('/storage')&&c.body).length;
+  await apply.onclick();assert.equal(calls.filter(c=>c.url.endsWith('/storage')&&c.body).length,requests);
+  input.value='c:'+String.fromCharCode(92)+'records'+String.fromCharCode(92);input.oninput();assert.equal(apply.disabled,true);
+  input.value='C:/other-records';input.oninput();assert.equal(apply.disabled,false);
+  await apply.onclick();assert.equal(apply.disabled,true);
+  assert.ok(find('当前使用：C:/other-records'));
   await find('导出清单').onclick();
   assert.ok(find('已导出清单。'));
   assert.ok(!all(host).some(n=>(n.textContent||'').includes('导出的是版本清单')));
@@ -155,6 +163,8 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   purpose.value='';purpose.onchange();
   failCapture=true;await preview.onclick();check.checked=true;check.onchange();await save.onclick();
   assert.ok(find('预览已过期或失效，请重新预览后确认保存。'));
+  assert.ok(find('关闭提示'));await find('关闭提示').onclick();
+  assert.equal(find('预览已过期或失效，请重新预览后确认保存。'),undefined);
   failCapture=false;await preview.onclick();
   assert.equal(find('预览已过期或失效，请重新预览后确认保存。'),undefined,'Fresh preview clears stale save error');
   assert.ok(all(host).some(n=>n.textContent?.includes('扫描完成后预览有效期 30 分钟')));
@@ -173,5 +183,6 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
   assert.equal(check.checked,false);
   await preview.onclick();check.checked=true;check.onchange();await save.onclick();
   assert.equal(calls.filter(c=>c.body?.preview_id).length,writes+1,'A new preview permits exactly one save');
+  for(const status of ['failed','interrupted']){resumedTask={id:'old-failure',action:'create',status,error:'historical failure'};const reopened=new Element('host');context.renderSnapshots(reopened,null,null);await tick();assert.ok(!all(reopened).some(n=>n.textContent==='historical failure'));assert.equal(all(reopened).find(n=>n.tag==='form').hidden,true,'Old failures must not reopen the composer');}
   console.log('Snapshot preview expiration, stale-error clearing, confirmation and record deletion UI checks passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});
