@@ -112,7 +112,18 @@ export function renderMarket(body, footerLeft, footerRight) {
       }
       pending=true;confirm.disabled=true;field.disabled=true;
       feedback.textContent=tr('正在下载…','Downloading…');
-      try{await download(target);feedback.textContent=state.downloads.get(target)?.message||'';}
+      try{
+        await download(target);
+        const completed=state.downloads.get(target)?.done||state.data?.items?.some(item=>item.url===target&&item.installed);
+        feedback.textContent=state.downloads.get(target)?.message||'';
+        if(completed){
+          title.textContent=tr('下载完成','Download complete');
+          dialog.setAttribute('aria-label',title.textContent);
+          field.remove();note.remove();confirm.remove();
+          if(!feedback.textContent)feedback.textContent=tr('已下载到当前实例。请检查依赖并重启 ComfyUI。','Downloaded to current instance. Check dependencies and restart ComfyUI.');
+          cancel.focus();
+        }
+      }
       finally{pending=false;field.disabled=false;confirm.disabled=false;cancel.textContent=tr('关闭','Close');}
     };
     dialog.addEventListener('close',()=>{dialog.remove();if(previousFocus?.isConnected)previousFocus.focus();});
